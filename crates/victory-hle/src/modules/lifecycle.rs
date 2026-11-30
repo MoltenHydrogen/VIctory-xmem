@@ -12,6 +12,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+use std::ptr;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi as gdi;
@@ -294,48 +295,124 @@ fn hook(hwnd: HWND) {
     super::gameinput::mouse::install(hwnd);
 }
 
-/// `VICTORY_FULLSCREEN=1` makes the title's window borderless and the size
-/// of the primary screen (`VICTORY_FULLSCREEN_RES=WIDTHxHEIGHT` for another
-/// size); what it shows is scaled to it. Wine hands a borderless window that
-/// covers the screen to the window manager as full screen.
+/// `VICTORY_FULLSCREEN=1` makes the title's window borderless and centered at
+/// 16:9 over a full-screen black backdrop (`VICTORY_FULLSCREEN_RES=WIDTHxHEIGHT`
+/// overrides the inner window size). Wine hands a borderless window to the
+/// window manager as full screen.
 fn fullscreen(hwnd: HWND) {
     if std::env::var_os("VICTORY_FULLSCREEN").is_none_or(|v| v != "1") {
         return;
     }
-    // SAFETY: a top-level window this thread just created.
+    // SAFETY: top-level windows created on this thread.
     unsafe {
+        let screen_w = wm::GetSystemMetrics(wm::SM_CXSCREEN);
+        let screen_h = wm::GetSystemMetrics(wm::SM_CYSCREEN);
+
+        // Fit the largest 16:9 rectangle inside the screen, unless overridden.
         let (width, height) = std::env::var("VICTORY_FULLSCREEN_RES")
-            .ok()
-            .as_deref()
-            .and_then(parse_window_limit)
-            .unwrap_or_else(|| {
-                (
-                    wm::GetSystemMetrics(wm::SM_CXSCREEN),
-                    wm::GetSystemMetrics(wm::SM_CYSCREEN),
-                )
-            });
+        .ok()
+        .as_deref()
+        .and_then(parse_window_limit)
+        .unwrap_or_else(|| {
+            if screen_w * 9 > screen_h * 16 {
+                ((screen_h * 16) / 9, screen_h)
+            } else {
+                (screen_w, (screen_w * 9) / 16)
+            }
+        });
+        let x = (screen_w - width) / 2;
+        let y = (screen_h - height) / 2;
+
+        // 1. Create a full-screen black backdrop window so Wine/WM sees a
+        //    screen-covering surface and the unused margins stay black.
+        let backdrop = spawn_black_backdrop(screen_w, screen_h);
+
+        // 2. Strip window chrome from the title window and center it at 16:9.
         let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
         let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
         let frame = wm::WS_EX_CLIENTEDGE
-            | wm::WS_EX_WINDOWEDGE
-            | wm::WS_EX_DLGMODALFRAME
-            | wm::WS_EX_STATICEDGE;
+        | wm::WS_EX_WINDOWEDGE
+        | wm::WS_EX_DLGMODALFRAME
+        | wm::WS_EX_STATICEDGE;
         wm::SetWindowLongW(
             hwnd,
             wm::GWL_STYLE,
             ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32,
         );
         wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !frame) as i32);
+
+        // Place `hwnd` above `backdrop` in Z-order.
+        if !backdrop.is_null() {
+            wm::SetWindowPos(
+                backdrop,
+                hwnd,
+                0,
+                0,
+                screen_w,
+                screen_h,
+                wm::SWP_NOACTIVATE,
+            );
+        }
+
         wm::SetWindowPos(
             hwnd,
-            std::ptr::null_mut(),
-            0,
-            0,
+            ptr::null_mut(),
+                         x,
+                         y,
+                         width,
+                         height,
+                         wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+        );
+
+        tracing::info!(
+            x,
+            y,
             width,
             height,
-            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+            screen_w,
+            screen_h,
+            "title window made borderless 16:9 letterboxed full screen"
         );
-        tracing::info!(width, height, "title window made borderless full screen");
+    }
+}
+
+use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject};
+
+unsafe fn spawn_black_backdrop(width: i32, height: i32) -> HWND {
+    let class_name: Vec<u16> = "VictoryBackdrop\0".encode_utf16().collect();
+    let window_name: Vec<u16> = "\0".encode_utf16().collect();
+
+    unsafe {
+        let wc = wm::WNDCLASSEXW {
+            cbSize: std::mem::size_of::<wm::WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wm::DefWindowProcW),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: ptr::null_mut(),
+            hIcon: ptr::null_mut(),
+            hCursor: ptr::null_mut(),
+            hbrBackground: GetStockObject(BLACK_BRUSH),
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: ptr::null_mut(),
+        };
+        wm::RegisterClassExW(&wc);
+
+        wm::CreateWindowExW(
+            wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW,
+            class_name.as_ptr(),
+                            window_name.as_ptr(),
+                            wm::WS_POPUP | wm::WS_VISIBLE,
+                            0,
+                            0,
+                            width,
+                            height,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+        )
     }
 }
 
